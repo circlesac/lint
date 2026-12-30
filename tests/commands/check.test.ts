@@ -3,7 +3,11 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { isWorkersProject, runChecks } from "../../src/commands/check.js";
+import {
+	isCfProject,
+	isWorkersProject,
+	runChecks,
+} from "../../src/commands/check.js";
 
 const write = (root: string, rel: string, text: string) => {
 	mkdirSync(join(root, rel, ".."), { recursive: true });
@@ -73,6 +77,49 @@ const scaffoldWorkers = (root: string) => {
 	execSync("git init -q && git add -A", { cwd: root, stdio: "pipe" });
 };
 
+/** Turn the Wrangler fixture into a migrated cf project (decision record 0013). */
+const scaffoldCf = (root: string) => {
+	scaffoldWorkers(root);
+	rmSync(join(root, "wrangler.jsonc"));
+	const pkg = JSON.parse(
+		String(require("node:fs").readFileSync(join(root, "package.json"))),
+	);
+	pkg.scripts.dev = "cf dev";
+	pkg.scripts.types = "cf workers types --mode development";
+	pkg.scripts.build = "cf build --mode dev";
+	pkg.scripts.deploy = "cf deploy --mode prod";
+	pkg.scripts["deploy:dev"] = "cf deploy -m dev";
+	pkg.devDependencies = {
+		cf: "^1.1.0",
+		vite: "^8.0.0",
+		"@cloudflare/vite-plugin": "^1.0.0",
+		vitest: "^5.0.0",
+	};
+	write(root, "package.json", JSON.stringify(pkg));
+	write(
+		root,
+		"cloudflare.config.ts",
+		'import { defineConfig } from "cf/config";\nexport default defineConfig({ accountId: "0123456789abcdef0123456789abcdef", worker: ({ mode }) => ({ name: "fixture" }) });\n',
+	);
+	write(
+		root,
+		"vite.config.ts",
+		'import { cloudflare } from "@cloudflare/vite-plugin";\nexport default { plugins: [cloudflare()] };\n',
+	);
+	write(root, ".gitignore", "node_modules/\n.cloudflare/\n");
+	write(
+		root,
+		"vitest.config.ts",
+		"export default defineConfig({ test: { coverage: { provider: 'istanbul' } }, plugins: [cloudflareTest({ config: true })] })\n",
+	);
+	write(
+		root,
+		".github/workflows/deploy.yml",
+		"jobs:\n  deploy:\n    steps:\n      - run: bunx cf deploy --mode prod # production\n",
+	);
+	execSync("git add -A", { cwd: root, stdio: "pipe" });
+};
+
 describe("check", () => {
 	let root: string;
 
@@ -139,12 +186,12 @@ describe("check", () => {
 				"No dependency on the latest tag or a wildcard",
 				"No exact version pins (use the package manager's default range)",
 				"Repository Biome config does not weaken noExplicitAny",
-				"No published Workers type package (wrangler types supersedes it)",
+				"No published Workers type package (generated types supersede it)",
 				"Each controller declares routes as classes with static route = createRoute(...) and a static handle function",
 				"Handlers read validated inputs only (no raw c.req.json/param/query, no casts)",
 				"tests/helpers/request.ts builds the app-typed client over app.fetch with an execution context from cloudflare:test",
 				"Tests call the API through the typed client, not app.request",
-				"Test runner config points the Workers pool at wrangler.jsonc (no node environment)",
+				"Test runner config points the Workers test integration at wrangler.jsonc (no node environment)",
 			]),
 		);
 	});
@@ -176,7 +223,7 @@ describe("check", () => {
 				"Each controller declares routes as classes with static route = createRoute(...) and a static handle function",
 				"Route method and path are declared in the controller",
 				"tests/helpers/request.ts builds the app-typed client over app.fetch with an execution context from cloudflare:test",
-				"Test runner config points the Workers pool at wrangler.jsonc (no node environment)",
+				"Test runner config points the Workers test integration at wrangler.jsonc (no node environment)",
 			]),
 		);
 	});
@@ -186,6 +233,96 @@ describe("check", () => {
 		const probe = runChecks(root).filter((r) => r.name.startsWith("Probe:"));
 		expect(probe).toHaveLength(1);
 		expect(probe[0]?.ok).toBe(false);
+	});
+
+	it("accepts the record 0014 plugin in a Wrangler project", () => {
+		scaffoldWorkers(root);
+		write(
+			root,
+			"vitest.config.ts",
+			"export default defineConfig({ plugins: [cloudflareTest({ wrangler: { configPath: './wrangler.jsonc' } })] })\n",
+		);
+		expect(runChecks(root, { probe: false }).filter((r) => !r.ok)).toEqual([]);
+	});
+
+	it("passes a compliant cf project", () => {
+		scaffoldCf(root);
+		expect(isCfProject(root)).toBe(true);
+		expect(isWorkersProject(root)).toBe(true);
+		expect(runChecks(root, { probe: false }).filter((r) => !r.ok)).toEqual([]);
+	});
+
+	it("accepts wrangler.config.ts in place of the Vite plugin", () => {
+		scaffoldCf(root);
+		rmSync(join(root, "vite.config.ts"));
+		write(root, "wrangler.config.ts", "export default {}\n");
+		expect(runChecks(root, { probe: false }).filter((r) => !r.ok)).toEqual([]);
+	});
+
+	it("fails a cf project on the Cloudflare policy and record 0013 misses", () => {
+		scaffoldCf(root);
+		write(root, "wrangler.jsonc", "{}");
+		write(
+			root,
+			"cloudflare.config.ts",
+			"export default defineConfig({ accountId: process.env.CLOUDFLARE_ACCOUNT_ID, worker: () => ({}) });\n",
+		);
+		write(root, "vite.config.ts", "export default {};\n");
+		write(root, ".gitignore", "node_modules/\n");
+		write(
+			root,
+			"vitest.config.ts",
+			"export default defineConfig({ plugins: [cloudflareTest({ wrangler: { configPath: './wrangler.jsonc' } })] })\n",
+		);
+		write(
+			root,
+			"scripts/release.sh",
+			"#!/bin/sh\ncf build && \\\n  cf deploy --prebuilt\n",
+		);
+		const pkg = JSON.parse(
+			String(require("node:fs").readFileSync(join(root, "package.json"))),
+		);
+		delete pkg.type;
+		delete pkg.devDependencies.cf;
+		pkg.scripts.types = "wrangler types";
+		pkg.scripts.deploy = "cf deploy";
+		pkg.scripts.preview = "cf previews deploy --mode production";
+		write(root, "package.json", JSON.stringify(pkg));
+		execSync("git add -A", { cwd: root, stdio: "pipe" });
+		const results = runChecks(root, { probe: false });
+		const failed = results.filter((r) => !r.ok).map((r) => r.name);
+		expect(failed).toEqual(
+			expect.arrayContaining([
+				"cloudflare.config.ts is the only project configuration (no Wrangler file left after cf migrate)",
+				'package.json is "type": "module" and depends on cf',
+				"types script is `cf workers types --mode development`",
+				"accountId is a literal account ID in cloudflare.config.ts",
+				"Bundler: vite.config.ts registers the Cloudflare Vite plugin, or wrangler.config.ts keeps the Wrangler bundler",
+				"Every cf build and upload command names --mode dev or prod",
+				".cloudflare/ is gitignored and not committed",
+				"Test runner config loads cloudflare.config.ts with cloudflareTest({ config: true }) (no node environment)",
+			]),
+		);
+		const unnamed =
+			results.find(
+				(r) =>
+					r.name ===
+					"Every cf build and upload command names --mode dev or prod",
+			)?.detail ?? "";
+		expect(unnamed).toContain("package.json#deploy: cf deploy");
+		expect(unnamed).toContain("package.json#preview");
+		expect(unnamed).toContain("scripts/release.sh: cf build");
+		expect(unnamed).toContain("cf deploy --prebuilt");
+		expect(unnamed).not.toContain("deploy:dev");
+		expect(unnamed).not.toContain("deploy.yml");
+	});
+
+	it("reports the missing test plugin for a cf project instead of running the probe", () => {
+		scaffoldCf(root);
+		const probe = runChecks(root).filter((r) => r.name.startsWith("Probe:"));
+		expect(probe).toHaveLength(1);
+		expect(probe[0]?.ok).toBe(false);
+		expect(probe[0]?.detail).toContain("@cloudflare/vitest-plugin");
 	});
 
 	it("runs only the generic set outside a Workers project", () => {

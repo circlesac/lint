@@ -9,13 +9,14 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { CheckResult } from "./check.js";
+import { type CheckResult, isCfProject } from "./check.js";
 
 /**
  * Behavioral probe for Cloudflare Workers APIs.
  *
  * Text checks can be satisfied to the letter; this probe judges behavior. It writes its own Vitest
- * configuration (Workers pool pointed at wrangler.jsonc, coverage thresholds) and its own test into a
+ * configuration (the Workers test integration pointed at cloudflare.config.ts, or at wrangler.jsonc in a
+ * project not yet migrated, plus coverage thresholds) and its own test into a
  * temporary directory inside the repository, then runs the probe and the repository's tests under that
  * configuration. Nothing the repository's own config or scripts say can change what is measured.
  */
@@ -89,13 +90,15 @@ export function satisfiesRange(version: string, range: string): boolean {
 	});
 }
 
-function peerRangeMismatch(root: string): string | undefined {
-	const poolPath = join(
-		root,
-		"node_modules",
-		"@cloudflare/vitest-pool-workers",
-		"package.json",
-	);
+/** Current test integration (decision record 0014) and the deprecated one it renamed (record 0004). */
+const pluginPackage = "@cloudflare/vitest-plugin";
+const legacyPoolPackage = "@cloudflare/vitest-pool-workers";
+
+function peerRangeMismatch(
+	root: string,
+	integration: string,
+): string | undefined {
+	const poolPath = join(root, "node_modules", integration, "package.json");
 	if (!existsSync(poolPath)) return undefined;
 	let peers: Record<string, string> = {};
 	try {
@@ -113,15 +116,19 @@ function peerRangeMismatch(root: string): string | undefined {
 	if (!range || !installed) return undefined;
 	return satisfiesRange(installed, range)
 		? undefined
-		: `vitest ${installed} is installed but @cloudflare/vitest-pool-workers requires ${range}; install the runner at that major (for example bun add -d vitest@4) until the pool supports the newer one`;
+		: `vitest ${installed} is installed but ${integration} requires ${range}; ${integration === legacyPoolPackage ? `replace it with ${pluginPackage} (decision record 0014)` : "install the runner at a major inside that range"}`;
 }
 
 export function runWorkersProbe(root: string): CheckResult[] {
 	const results: CheckResult[] = [];
 	const has = (pkg: string) => existsSync(join(root, "node_modules", pkg));
-	const missing = ["vitest", "@cloudflare/vitest-pool-workers"].filter(
-		(pkg) => !has(pkg),
-	);
+	const cf = isCfProject(root);
+	// A cf project needs the plugin's `config` option; a Wrangler project may still use the deprecated pool.
+	const integration =
+		cf || has(pluginPackage) || !has(legacyPoolPackage)
+			? pluginPackage
+			: legacyPoolPackage;
+	const missing = ["vitest", integration].filter((pkg) => !has(pkg));
 	const coverageProvider = has("@vitest/coverage-istanbul")
 		? "istanbul"
 		: has("@vitest/coverage-v8")
@@ -130,7 +137,7 @@ export function runWorkersProbe(root: string): CheckResult[] {
 	if (missing.length > 0 || !coverageProvider) {
 		results.push(
 			result(
-				"Probe: test runner, Workers pool, and a coverage provider are installed",
+				"Probe: test runner, Workers test integration, and a coverage provider are installed",
 				false,
 				[
 					...missing,
@@ -140,11 +147,11 @@ export function runWorkersProbe(root: string): CheckResult[] {
 		);
 		return results;
 	}
-	const peer = peerRangeMismatch(root);
+	const peer = peerRangeMismatch(root, integration);
 	if (peer) {
 		results.push(
 			result(
-				"Probe: installed test runner satisfies the Workers pool's peer range",
+				"Probe: installed test runner satisfies the Workers test integration's peer range",
 				false,
 				peer,
 			),
@@ -162,18 +169,22 @@ export function runWorkersProbe(root: string): CheckResult[] {
 	rmSync(probeDir, { recursive: true, force: true });
 	mkdirSync(probeDir, { recursive: true });
 	const configPath = join(probeDir, "vitest.config.mts");
+	const wrangler = `{ wrangler: { configPath: ${JSON.stringify(join(root, "wrangler.jsonc"))} } }`;
+	const options = cf
+		? `{ config: ${JSON.stringify(join(root, "cloudflare.config.ts"))} }`
+		: wrangler;
+	const legacy = integration === legacyPoolPackage;
 	writeFileSync(
 		configPath,
-		`import { cloudflarePool, cloudflareTest } from "@cloudflare/vitest-pool-workers";
+		`import { ${legacy ? "cloudflarePool, " : ""}cloudflareTest } from ${JSON.stringify(integration)};
 import { defineConfig } from "vitest/config";
 export default defineConfig({
-	test: {
-		pool: cloudflarePool({ wrangler: { configPath: ${JSON.stringify(join(root, "wrangler.jsonc"))} } }),
+	test: {${legacy ? `\n\t\tpool: cloudflarePool(${wrangler}),` : ""}
 		include: [${JSON.stringify(`${probeDirName}/**/*.test.ts`)}, "tests/**/*.test.ts", "test/**/*.test.ts"],
 		exclude: ["**/node_modules/**", "**/dist/**"],
 		coverage: { provider: ${JSON.stringify(coverageProvider)}, include: ["src/**"], reporter: ["text-summary"], thresholds: { lines: 80, branches: 80, functions: 80, statements: 80 } },
 	},
-	plugins: [cloudflareTest({ wrangler: { configPath: ${JSON.stringify(join(root, "wrangler.jsonc"))} } })],
+	plugins: [cloudflareTest(${options})],
 });
 `,
 	);
@@ -233,7 +244,7 @@ describe("circlesac probe", () => {
 		]);
 		results.push(
 			result(
-				"Probe: app serves /openapi.json (3.x, one path per controller) and /docs under the Workers pool",
+				"Probe: app serves /openapi.json (3.x, one path per controller) and /docs under the Workers test integration",
 				probe.code === 0,
 				probe.code === 0 ? undefined : tail(probe.out),
 			),
@@ -245,7 +256,7 @@ describe("circlesac probe", () => {
 		]);
 		results.push(
 			result(
-				"Probe: repository tests pass under the Workers pool with 80% coverage of src",
+				"Probe: repository tests pass under the Workers test integration with 80% coverage of src",
 				suite.code === 0,
 				suite.code === 0 ? undefined : tail(suite.out),
 			),
